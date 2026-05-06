@@ -9,7 +9,7 @@ export function runCommand(command, args = [], options = {}) {
     input: options.input,
     maxBuffer: options.maxBuffer,
     stdio: options.stdio ?? "pipe",
-    shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+    shell: process.platform === "win32",
     windowsHide: true
   });
 
@@ -78,7 +78,7 @@ export function terminateProcessTree(pid, options = {}) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
 
-    if (result.error?.code === "ENOENT") {
+    if (result.error?.code === "ENOENT" || /operation attempted is not supported/i.test(combinedOutput)) {
       try {
         killImpl(pid);
         return { attempted: true, delivered: true, method: "kill" };

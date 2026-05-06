@@ -1,8 +1,8 @@
 {
   "name": "codex",
-  "version": "1.0.3",
-  "description": "Use Codex from Claude Code to review code or delegate tasks.",
+  "version": "1.0.4",
+  "description": "Use Codex from Claude Code to review code or delegate tasks. Extended with relief, ask, plan, fanout, and use commands.",
   "author": {
-    "name": "OpenAI"
+    "name": "juulsverne"
   }
 }

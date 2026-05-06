@@ -74,12 +74,17 @@ test("continue is not exposed as a user-facing command", () => {
   const commandFiles = fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort();
   assert.deepEqual(commandFiles, [
     "adversarial-review.md",
+    "ask.md",
     "cancel.md",
+    "fanout.md",
+    "plan.md",
+    "relief.md",
     "rescue.md",
     "result.md",
     "review.md",
     "setup.md",
-    "status.md"
+    "status.md",
+    "use.md"
   ]);
 });
 
@@ -165,11 +170,43 @@ test("result and cancel commands are exposed as deterministic runtime entrypoint
   const resultHandling = read("skills/codex-result-handling/SKILL.md");
 
   assert.match(result, /disable-model-invocation:\s*true/);
-  assert.match(result, /codex-companion\.mjs" result \$ARGUMENTS/);
+  assert.match(result, /codex-companion\.mjs" result "\$ARGUMENTS"/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
-  assert.match(cancel, /codex-companion\.mjs" cancel \$ARGUMENTS/);
+  assert.match(cancel, /codex-companion\.mjs" cancel "\$ARGUMENTS"/);
   assert.match(resultHandling, /do not turn a failed or incomplete Codex run into a Claude-side implementation attempt/i);
   assert.match(resultHandling, /if Codex was never successfully invoked, do not generate a substitute answer at all/i);
+});
+
+test("use command is exposed as a deterministic Claude asset bridge", () => {
+  const source = read("commands/use.md");
+  assert.match(source, /description: Run Codex with an imported Claude Code agent or skill as prompt context/);
+  assert.match(source, /argument-hint: '<agent\|skill> <name>/);
+  assert.match(source, /disable-model-invocation:\s*true/);
+  assert.match(source, /allowed-tools:\s*Bash\(node:\*\)/);
+  assert.match(source, /codex-companion\.mjs" use "\$ARGUMENTS"/);
+  assert.match(source, /Do not summarize or rewrite it/i);
+});
+
+test("plan ask and fanout commands are exposed as deterministic runtime entrypoints", () => {
+  const plan = read("commands/plan.md");
+  const ask = read("commands/ask.md");
+  const fanout = read("commands/fanout.md");
+
+  assert.match(plan, /description: Ask Codex for a structured implementation plan/);
+  assert.match(plan, /argument-hint: '\[--output <path>\]/);
+  assert.match(plan, /disable-model-invocation:\s*true/);
+  assert.match(plan, /allowed-tools:\s*Bash\(node:\*\)/);
+  assert.match(plan, /codex-companion\.mjs" plan "\$ARGUMENTS"/);
+
+  assert.match(ask, /description: Ask Codex a quick read-only question/);
+  assert.match(ask, /disable-model-invocation:\s*true/);
+  assert.match(ask, /codex-companion\.mjs" ask "\$ARGUMENTS"/);
+
+  assert.match(fanout, /description: Run a Claude-vs-Codex fanout/);
+  assert.match(fanout, /compare \[<id>\]/);
+  assert.match(fanout, /cleanup \[<id>\] \[--force\]/);
+  assert.match(fanout, /disable-model-invocation:\s*true/);
+  assert.match(fanout, /codex-companion\.mjs" fanout "\$ARGUMENTS"/);
 });
 
 test("internal docs use task terminology for rescue runs", () => {
@@ -199,7 +236,7 @@ test("setup command can offer Codex install and still points users to codex logi
   const setup = read("commands/setup.md");
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 
-  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\]'/);
+  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--install-relief-shim/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
   assert.match(setup, /codex-companion\.mjs" setup --json \$ARGUMENTS/);

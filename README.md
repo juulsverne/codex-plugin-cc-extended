@@ -1,17 +1,33 @@
-# Codex plugin for Claude Code
+# Codex plugin for Claude Code (Extended)
 
 Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
 
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
 they already have.
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
+> **Fork notice.** This is an extended fork of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) (Apache-2.0). The original commands (`/codex:setup`, `/codex:review`, `/codex:adversarial-review`, `/codex:rescue`, `/codex:status`, `/codex:result`, `/codex:cancel`) are OpenAI's work. This fork adds five additional companion commands — `/codex:relief`, `/codex:plan`, `/codex:ask`, `/codex:fanout`, and `/codex:use` — plus the supporting helpers, prompts, and tests for them. Maintained by [juulsverne](https://github.com/juulsverne). Development of the new commands was AI-assisted.
+
+At a glance:
+
+```bash
+/codex:setup                                  # check Codex is installed and authenticated
+/codex:review --background                    # kick off a review
+/codex:plan -- redesign the auth middleware   # ask Codex for a structured plan
+/codex:rescue investigate the failing tests   # delegate work to Codex
+/codex:status                                 # check progress
+/codex:result                                 # read the verdict
+```
 
 ## What You Get
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work and manage background jobs
+- `/codex:plan` to ask Codex for a structured implementation plan without editing source
+- `/codex:ask` for a quick read-only Codex consult about the current repository
+- `/codex:fanout` to run Claude and Codex on the same task in parallel worktrees and compare the results
+- `/codex:use` to run Codex with an imported Claude Code agent or skill as prompt context
+- `/codex:relief` (and the `codex-relief` terminal shim) to hand off the current Claude Code session to Codex when you hit a usage limit or want to migrate
 
 ## Requirements
 
@@ -24,13 +40,13 @@ they already have.
 Add the marketplace in Claude Code:
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+/plugin marketplace add juulsverne/codex-plugin-cc-extended
 ```
 
 Install the plugin:
 
 ```bash
-/plugin install codex@openai-codex
+/plugin install codex@codex-extended
 ```
 
 Reload plugins:
@@ -162,6 +178,92 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
 
+### `/codex:plan`
+
+Asks Codex for a structured implementation plan without editing any source.
+
+Use it when you want to think before you build — Codex returns a plan with goals, constraints, the chosen approach plus 1-2 alternatives, concrete steps, risks, and verification.
+
+The plan is written to `<repo>/.codex/plans/<slug>-<short-id>.md` by default. Override the location with `--output <path>`.
+
+It supports `--wait`, `--background`, `--resume`, `--fresh`, `--model`, and `--effort`.
+
+Examples:
+
+```bash
+/codex:plan -- migrate the auth middleware to async/await
+/codex:plan --output docs/auth-plan.md -- redesign the connection pool
+/codex:plan --resume -- factor in the new rate-limit constraint
+/codex:plan --background --model spark -- outline the cache layer rewrite
+```
+
+This command is read-only. It does not modify source files — only the plan file under `.codex/plans/`.
+
+### `/codex:ask`
+
+Sends a quick read-only question about the repository to Codex.
+
+Use it when you want a fast answer with file:line citations rather than a full review or rescue task. Codex will ask one clarifying question if your prompt is ambiguous instead of guessing.
+
+It supports `--model` and `--effort`.
+
+Examples:
+
+```bash
+/codex:ask -- which file owns the rate-limit configuration?
+/codex:ask -- where do we serialize JWT claims into the session cookie?
+/codex:ask --model spark -- summarize the request lifecycle for /api/login
+```
+
+This command is read-only. It does not edit files.
+
+### `/codex:fanout`
+
+Runs Claude and Codex on the same task in parallel git worktrees and compares the two attempts.
+
+Use it when you want to:
+
+- compare how Claude and Codex approach the same problem
+- pick the stronger implementation, or hybridize the two
+- pressure-test a tricky change with two independent attempts
+
+The command creates isolated worktrees under `<repo>/.codex/fanouts/<id>/{codex,claude}` from your current `HEAD`. Each side gets the same task. After both finish, `compare` collects the diffs and runs a fanout judge that recommends `Codex`, `Claude`, `hybrid`, or `neither` with reasoning and merge guidance.
+
+It refuses to run on a dirty working tree by default.
+
+Examples:
+
+```bash
+/codex:fanout -- add input validation to the signup endpoint
+/codex:fanout --model spark -- write the new request validator
+/codex:fanout compare                # judge the most recent fanout
+/codex:fanout compare <id>           # judge a specific fanout by id
+/codex:fanout cleanup                # remove the most recent fanout's worktrees
+/codex:fanout cleanup <id> --force   # remove a specific fanout, ignoring dirty state
+```
+
+State for each fanout is persisted under `.codex/fanouts/<id>/` so you can compare or clean up later.
+
+### `/codex:use`
+
+Runs Codex with a Claude Code agent or skill imported as prompt context.
+
+Use it when you want Codex to follow the methodology, voice, or workflow rules from a Claude Code asset without leaving the Codex task runtime.
+
+Examples:
+
+```bash
+/codex:use agent engineering-code-reviewer -- review my current changes
+/codex:use skill frontend-design -- redesign the dashboard hero
+/codex:use agent engineering-frontend-developer --skill frontend-design -- improve this UI
+/codex:use skill superpowers:brainstorming -- help me think through caching strategy
+/codex:use agent engineering-backend-architect --write --background -- draft the new auth service
+```
+
+It searches project `.claude` assets first, then user-level `~/.claude` assets, then enabled Claude Code plugins. Plugin assets can be selected with `plugin:name` syntax such as `superpowers:brainstorming`.
+
+By default `/codex:use` is read-only. Add `--write` when Codex should be allowed to edit the workspace.
+
 ### `/codex:status`
 
 Shows running and recent Codex jobs for the current repository.
@@ -202,12 +304,37 @@ Examples:
 /codex:cancel task-abc123
 ```
 
+### `/codex:relief`
+
+Hands off the current Claude Code session to Codex. Useful when Claude Code hits a usage limit, when you want to migrate a long session to Codex, or when Claude Code is unavailable and you need to keep working from a terminal.
+
+Relief reads the most recent Claude Code transcript for the current working directory, extracts a compacted briefing (any `/compact` summaries, the latest plan or todo list, the last few exchanges, and a manifest of touched files), writes it to `~/.claude/codex-relief-briefings/`, and launches `codex` with the briefing path as the initial prompt.
+
+Examples:
+
+```bash
+/codex:relief                              # use the most recent session in this repo
+/codex:relief --pick                       # pick a session interactively
+/codex:relief --session <uuid>             # use an explicit Claude session id
+/codex:relief --resume-job task-abc123     # resume a recent Codex job and inject the briefing
+/codex:relief --fresh                      # start a brand-new Codex session
+/codex:relief --print-only                 # just write the briefing, do not launch Codex
+```
+
+To run `codex-relief` from a terminal (the case when Claude Code is rate-limited or otherwise unavailable), install the local shim once:
+
+```bash
+/codex:setup --install-relief-shim
+```
+
+That writes a small `codex-relief` (or `codex-relief.cmd` on Windows) wrapper to `~/.local/bin` (or `~/bin` on Windows). Add `--shim-dir <path>` to choose a different directory, or `--dry-run` to preview without writing. After the shim is on `PATH`, you can run `codex-relief` from any terminal — even when Claude Code itself is offline.
+
 ### `/codex:setup`
 
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
-You can also use `/codex:setup` to manage the optional review gate.
+You can also use `/codex:setup` to manage the optional review gate or install the `codex-relief` terminal shim.
 
 #### Enabling review gate
 

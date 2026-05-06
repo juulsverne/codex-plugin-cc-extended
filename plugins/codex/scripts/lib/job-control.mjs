@@ -31,6 +31,12 @@ function getJobTypeLabel(job) {
   if (job.kind === "adversarial-review") {
     return "adversarial-review";
   }
+  if (job.kind === "use") {
+    return "use";
+  }
+  if (["plan", "ask", "fanout", "fanout-judge"].includes(job.kind)) {
+    return job.kind;
+  }
   if (job.jobClass === "review") {
     return "review";
   }

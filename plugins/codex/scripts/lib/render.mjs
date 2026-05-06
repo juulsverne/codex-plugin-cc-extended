@@ -322,6 +322,113 @@ export function renderTaskResult(parsedResult, meta) {
   return `${message}\n`;
 }
 
+export function renderPlanResult(parsedResult, meta) {
+  const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput.trimEnd() : "";
+  const lines = [
+    "# Codex Plan",
+    "",
+    `Plan written to: ${meta.planPath}`,
+    ""
+  ];
+
+  if (rawOutput) {
+    lines.push(rawOutput);
+  } else {
+    lines.push("Codex did not return a plan body.");
+  }
+
+  appendReasoningSection(lines, meta.reasoningSummary);
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderFanoutKickoff(payload) {
+  const lines = [
+    `# Codex Fanout ${payload.id}`,
+    "",
+    `Codex job: ${payload.codexJobId}`,
+    "",
+    `Codex worktree: ${payload.codexWorktree}`,
+    `Codex branch: ${payload.codexBranch}`,
+    `Claude worktree: ${payload.claudeWorktree}`,
+    `Claude branch: ${payload.claudeBranch}`,
+    "",
+    `Fanout ${payload.id} is live. Codex is working in ${payload.codexWorktree} on branch ${payload.codexBranch}.`,
+    "",
+    "Your role is the Claude side. Switch to the Claude worktree, perform the same task, and commit your work to the Claude branch.",
+    "",
+    `When both attempts finish, run /codex:fanout compare ${payload.id}.`
+  ];
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function renderDiffSide(lines, diff) {
+  lines.push(`## ${diff.role === "codex" ? "Codex" : "Claude"}`);
+  lines.push("");
+  lines.push(`Branch: ${diff.branch}`);
+  lines.push(`Range: ${diff.range}`);
+  lines.push("");
+  lines.push("Files:");
+  if (diff.fileList.length === 0) {
+    lines.push("- (none)");
+  } else {
+    for (const file of diff.fileList) {
+      lines.push(`- ${file}`);
+    }
+  }
+  lines.push("");
+  lines.push("Diffstat:");
+  lines.push("```text");
+  lines.push(diff.diffstat || "(none)");
+  lines.push("```");
+  lines.push("");
+  lines.push("Patch:");
+  lines.push("```diff");
+  lines.push(diff.patch || "(none)");
+  if (diff.truncated) {
+    lines.push("\n... truncated ...");
+  }
+  lines.push("```", "");
+}
+
+export function renderFanoutCompare(comparison, judgeText) {
+  const lines = [
+    `# Codex Fanout Compare ${comparison.id}`,
+    "",
+    `Task: ${comparison.task}`,
+    `Base: ${comparison.baseSha}`,
+    ""
+  ];
+
+  renderDiffSide(lines, comparison.codex);
+  renderDiffSide(lines, comparison.claude);
+
+  lines.push("## Judge");
+  lines.push("");
+  lines.push(String(judgeText ?? "").trim() || "No judge verdict was returned.");
+  lines.push("");
+  lines.push("## Merge Suggestions");
+  lines.push("");
+  lines.push(`To take Codex's side:   git merge ${comparison.codex.branch}`);
+  lines.push(`To take Claude's side:  git merge ${comparison.claude.branch}`);
+  lines.push(`Then run /codex:fanout cleanup ${comparison.id}`);
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderFanoutCleanup(report) {
+  const lines = [`# Codex Fanout Cleanup ${report.id}`, ""];
+  lines.push("Worktrees:");
+  for (const entry of report.worktrees) {
+    lines.push(`- ${entry.path}: ${entry.removed ? "removed" : entry.message}`);
+  }
+  lines.push("", "Branches:");
+  for (const entry of report.branches) {
+    lines.push(`- ${entry.branch}: ${entry.removed ? "removed" : entry.message}`);
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
 export function renderStatusReport(report) {
   const lines = [
     "# Codex Status",

@@ -1,19 +1,24 @@
 {
-  "name": "@openai/codex-plugin-cc",
-  "version": "1.0.3",
+  "name": "codex-plugin-cc-extended",
+  "version": "1.0.4",
   "private": true,
   "type": "module",
-  "description": "Use Codex from Claude Code to review code or delegate tasks.",
+  "description": "Extended fork of OpenAI's Codex plugin for Claude Code, adding /relief, /ask, /plan, /fanout, and /use commands.",
   "license": "Apache-2.0",
+  "author": "juulsverne",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/juulsverne/codex-plugin-cc-extended.git"
+  },
   "engines": {
     "node": ">=18.18.0"
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
     "check-version": "node scripts/bump-version.mjs --check",
-    "prebuild": "mkdir -p plugins/codex/.generated/app-server-types && codex app-server generate-ts --out plugins/codex/.generated/app-server-types",
+    "prebuild": "node -e \"require('node:fs').mkdirSync('plugins/codex/.generated/app-server-types',{recursive:true})\" && codex app-server generate-ts --out plugins/codex/.generated/app-server-types",
     "build": "tsc -p tsconfig.app-server.json",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
