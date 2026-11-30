@@ -217,6 +217,18 @@ function structuredReviewPayload(prompt) {
 }
 
 function taskPayload(prompt, resume) {
+  if (prompt.includes("# Codex Implementation Plan")) {
+    return "## Goals\\n- Ship the requested change.\\n\\n## Constraints\\n- Keep source edits out of the planning turn.\\n\\n## Approach\\nUse the existing plugin plumbing. Alternative: add a separate runner, but that would duplicate lifecycle code.\\n\\n## Steps\\n1. Wire the command.\\n2. Add tests.\\n\\n## Risks\\n- Resume could target the wrong thread.\\n\\n## Verification\\n- Run npm test.";
+  }
+
+  if (prompt.includes("# Codex Quick Consult")) {
+    return "AuthService.refresh is referenced from src/auth.js:12.";
+  }
+
+  if (prompt.includes("# Fanout Judge")) {
+    return "Recommendation: hybrid\\n\\nReasoning:\\n- Codex and Claude diffs are both minimal.\\n- Neither side shows verification output.\\n- Combine only after manual inspection.\\n\\nMerge guidance:\\n- Prefer the smaller verified change.";
+  }
+
   if (prompt.includes("<task>") && prompt.includes("Only review the work from the previous Claude turn.")) {
     if (BEHAVIOR === "adversarial-clean") {
       return "ALLOW: No blocking issues found in the previous turn.";

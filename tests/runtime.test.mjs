@@ -47,7 +47,7 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  fs.copyFileSync(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
@@ -173,6 +173,234 @@ test("task runs when the active provider does not require OpenAI login", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Handled the requested task/);
+});
+
+test("use skill assembles imported Claude skill prompt", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.mkdirSync(path.join(repo, ".claude", "skills", "frontend-design", "reference"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, ".claude", "skills", "frontend-design", "SKILL.md"),
+    "---\nname: frontend-design\ndescription: Design skill\n---\n\nUse a strong visual hierarchy.\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(repo, ".claude", "skills", "frontend-design", "reference", "typography.md"),
+    "Typography reference.\n",
+    "utf8"
+  );
+
+  const result = run(process.execPath, [SCRIPT, "use", "skill", "frontend-design", "--", "describe the redesign"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task/);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.match(fakeState.lastTurnStart.prompt, /<imported_asset>/);
+  assert.match(fakeState.lastTurnStart.prompt, /name: frontend-design/);
+  assert.match(fakeState.lastTurnStart.prompt, /Use a strong visual hierarchy/);
+  assert.match(fakeState.lastTurnStart.prompt, /reference\/typography\.md/);
+  assert.match(fakeState.lastTurnStart.prompt, /<user_task>\s*describe the redesign\s*<\/user_task>/);
+});
+
+test("use agent with extra skill preserves runtime flags and metadata", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.mkdirSync(path.join(repo, ".claude", "agents", "engineering"), { recursive: true });
+  fs.mkdirSync(path.join(repo, ".claude", "skills", "frontend-design"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, ".claude", "agents", "engineering", "engineering-frontend-developer.md"),
+    "---\nname: Frontend Developer\ndescription: Frontend agent\n---\n\nBuild maintainable UI.\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(repo, ".claude", "skills", "frontend-design", "SKILL.md"),
+    "---\nname: frontend-design\ndescription: Design skill\n---\n\nDesign carefully.\n",
+    "utf8"
+  );
+
+  const result = run(
+    process.execPath,
+    [
+      SCRIPT,
+      "use",
+      "agent",
+      "engineering-frontend-developer",
+      "--skill",
+      "frontend-design",
+      "--model",
+      "gpt-5.4-mini",
+      "--effort",
+      "high",
+      "--write",
+      "--",
+      "improve the header"
+    ],
+    {
+      cwd: repo,
+      env: buildEnv(binDir)
+    }
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.model, "gpt-5.4-mini");
+  assert.equal(fakeState.lastTurnStart.effort, "high");
+  assert.match(fakeState.lastTurnStart.prompt, /workspace-write authorized/);
+  assert.match(fakeState.lastTurnStart.prompt, /<extra_imported_skill>/);
+
+  const state = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
+  assert.equal(state.jobs[0].kind, "use");
+  assert.equal(state.jobs[0].kindLabel, "use");
+  assert.equal(state.jobs[0].reviewGateExempt, true);
+  assert.equal(state.jobs[0].importedAsset.name, "engineering-frontend-developer");
+  assert.equal(state.jobs[0].importedSkills[0].name, "frontend-design");
+});
+
+test("use background jobs are queued with use metadata", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "slow-task");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.mkdirSync(path.join(repo, ".claude", "skills", "frontend-design"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, ".claude", "skills", "frontend-design", "SKILL.md"),
+    "---\nname: frontend-design\n---\n\nDesign carefully.\n",
+    "utf8"
+  );
+
+  const result = run(process.execPath, [SCRIPT, "use", "skill", "frontend-design", "--background", "--json", "--", "inspect layout"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.jobId, /^use-/);
+  const state = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
+  assert.equal(state.jobs[0].kind, "use");
+  assert.equal(state.jobs[0].kindLabel, "use");
+  assert.equal(state.jobs[0].reviewGateExempt, true);
+});
+
+test("plan writes structured output", { timeout: 60000 }, async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const first = run(process.execPath, [SCRIPT, "plan", "--json", "--", "migrate auth to JWTs"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(first.status, 0, first.stderr);
+  const firstPayload = JSON.parse(first.stdout);
+  assert.match(firstPayload.planPath, /\.codex[\\/]plans[\\/]/);
+
+  const stateAfterFirst = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
+  const planPath = stateAfterFirst.jobs[0].planPath;
+  assert.equal(stateAfterFirst.jobs[0].kind, "plan");
+  assert.equal(stateAfterFirst.jobs[0].kindLabel, "plan");
+  assert.match(fs.readFileSync(planPath, "utf8"), /## Goals[\s\S]+## Verification/);
+
+  const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({
+      hook_event_name: "SessionEnd",
+      cwd: repo
+    })
+  });
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+});
+
+test("ask runs read-only and records ask metadata", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run(process.execPath, [SCRIPT, "ask", "--", "where is AuthService.refresh called?"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /src\/auth\.js:12/);
+  const state = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
+  assert.equal(state.jobs[0].kind, "ask");
+  assert.equal(state.jobs[0].kindLabel, "ask");
+  assert.equal(state.jobs[0].write, false);
+});
+
+test("fanout kickoff, compare, and cleanup use tracked jobs and state", { timeout: 90000 }, async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const kickoff = run(process.execPath, [SCRIPT, "fanout", "--", "refactor request pipeline"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(kickoff.status, 0, kickoff.stderr);
+  assert.match(kickoff.stdout, /Fanout fan-[0-9a-f]+ is live/);
+  const id = kickoff.stdout.match(/Fanout (fan-[0-9a-f]+) is live/)[1];
+
+  const stateDir = resolveStateDir(repo);
+  const fanoutRecord = JSON.parse(fs.readFileSync(path.join(stateDir, "fanouts", `${id}.json`), "utf8"));
+  assert.equal(fs.existsSync(fanoutRecord.codexWorktree), true);
+  assert.equal(fs.existsSync(fanoutRecord.claudeWorktree), true);
+
+  await waitFor(() => {
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+    const job = state.jobs.find((candidate) => candidate.id === fanoutRecord.codexJobId);
+    return job?.status === "completed" ? job : null;
+  }, { timeoutMs: 30000 });
+
+  const compare = run(process.execPath, [SCRIPT, "fanout", "compare", id], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(compare.status, 0, compare.stderr);
+  assert.match(compare.stdout, /Recommendation: hybrid/);
+  const stateAfterCompare = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(stateAfterCompare.jobs[0].kind, "fanout-judge");
+  assert.equal(stateAfterCompare.jobs[0].reviewGateExempt, true);
+
+  const cleanup = run(process.execPath, [SCRIPT, "fanout", "cleanup", id, "--force"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(fs.existsSync(fanoutRecord.codexWorktree), false);
+  assert.equal(fs.existsSync(fanoutRecord.claudeWorktree), false);
+  assert.equal(fs.existsSync(path.join(stateDir, "fanouts", `${id}.json`)), false);
 });
 
 test("task runs without auth preflight so Codex can refresh an expired session", () => {
@@ -1841,6 +2069,50 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Codex Stop Gate Review/);
+});
+
+test("stop hook skips review gate after a use job", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.mkdirSync(path.join(repo, ".claude", "skills", "frontend-design"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, ".claude", "skills", "frontend-design", "SKILL.md"),
+    "---\nname: frontend-design\n---\n\nDesign carefully.\n",
+    "utf8"
+  );
+
+  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const use = run(process.execPath, [SCRIPT, "use", "skill", "frontend-design", "--", "inspect layout"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(use.status, 0, use.stderr);
+  const beforeStop = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.prompt;
+
+  const allowed = run(process.execPath, [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({
+      cwd: repo,
+      last_assistant_message: "Codex use completed."
+    })
+  });
+
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stdout.trim(), "");
+  const afterStop = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.prompt;
+  assert.equal(afterStop, beforeStop);
 });
 
 test("stop hook logs running tasks to stderr without blocking when the review gate is disabled", () => {

@@ -1,6 +1,6 @@
 ---
-description: Check whether the local Codex CLI is ready and optionally toggle the stop-time review gate
-argument-hint: '[--enable-review-gate|--disable-review-gate]'
+description: Check whether the local Codex CLI is ready, optionally toggle the stop-time review gate, and install the codex-relief shim
+argument-hint: '[--enable-review-gate|--disable-review-gate] [--install-relief-shim [--shim-dir <path>] [--dry-run]]'
 allowed-tools: Bash(node:*), Bash(npm:*), AskUserQuestion
 ---
 
