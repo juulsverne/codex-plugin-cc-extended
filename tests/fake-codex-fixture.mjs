@@ -4,9 +4,10 @@ import process from "node:process";
 
 import { writeExecutable } from "./helpers.mjs";
 
-export function installFakeCodex(binDir, behavior = "review-ok") {
+export function installFakeCodex(binDir, behavior = "review-ok", options = {}) {
   const statePath = path.join(binDir, "fake-codex-state.json");
   const scriptPath = path.join(binDir, "codex");
+  const versionString = typeof options.versionString === "string" ? options.versionString : "codex-cli test";
   const source = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,6 +15,7 @@ const readline = require("node:readline");
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
+	const VERSION_STRING = ${JSON.stringify(versionString)};
 	const interruptibleTurns = new Map();
 
 	function loadState() {
@@ -233,7 +235,7 @@ function taskPayload(prompt, resume) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli test");
+  console.log(VERSION_STRING);
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {

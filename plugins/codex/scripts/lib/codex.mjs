@@ -34,10 +34,15 @@
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
-import { binaryAvailable } from "./process.mjs";
+import { binaryAvailable, runCommand } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -792,21 +797,207 @@ async function getCodexAuthStatusFromClient(client, cwd) {
 export function getCodexAvailability(cwd) {
   const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
   if (!versionStatus.available) {
-    return versionStatus;
+    return { ...versionStatus, version: null, versionRaw: null };
   }
+
+  const versionInfo = parseCodexVersion(versionStatus.detail);
+  const versionFields = {
+    version: versionInfo ? versionInfo.raw : null,
+    versionRaw: versionStatus.detail
+  };
 
   const appServerStatus = binaryAvailable("codex", ["app-server", "--help"], { cwd });
   if (!appServerStatus.available) {
     return {
       available: false,
-      detail: `${versionStatus.detail}; advanced runtime unavailable: ${appServerStatus.detail}`
+      detail: `${versionStatus.detail}; advanced runtime unavailable: ${appServerStatus.detail}`,
+      ...versionFields
     };
   }
 
   return {
     available: true,
-    detail: `${versionStatus.detail}; advanced runtime available`
+    detail: `${versionStatus.detail}; advanced runtime available`,
+    ...versionFields
   };
+}
+
+/**
+ * Parse a `codex --version` output (e.g. "codex-cli 0.120.0") into a
+ * structured semver-ish object. Returns null when no semver is found.
+ */
+export function parseCodexVersion(versionDetail) {
+  if (typeof versionDetail !== "string") {
+    return null;
+  }
+  const match = versionDetail.match(/(\d+)\.(\d+)\.(\d+)(?:[-+][\w.+-]+)?/);
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    raw: match[0]
+  };
+}
+
+/**
+ * Compare two Codex version strings/objects. Returns negative if a<b,
+ * positive if a>b, 0 if equal. Unparseable inputs sort before parseable ones.
+ */
+export function compareCodexVersions(a, b) {
+  const left = typeof a === "string" ? parseCodexVersion(a) : a;
+  const right = typeof b === "string" ? parseCodexVersion(b) : b;
+  if (!left && !right) return 0;
+  if (!left) return -1;
+  if (!right) return 1;
+  if (left.major !== right.major) return left.major - right.major;
+  if (left.minor !== right.minor) return left.minor - right.minor;
+  return left.patch - right.patch;
+}
+
+const MODEL_VERSION_REQUIREMENTS = [
+  {
+    label: "gpt-5.5",
+    minVersion: "0.125.0",
+    matches(model) {
+      return /\bgpt-5[.\-]5\b/i.test(model) && !/gpt-5-codex/i.test(model);
+    }
+  }
+];
+
+const CHATGPT_INCOMPATIBLE_MODELS = [
+  {
+    label: "gpt-5-codex",
+    matches(model) {
+      return /\bgpt-5-codex\b/i.test(model);
+    }
+  }
+];
+
+export function findModelVersionRequirement(model) {
+  if (!model || typeof model !== "string") {
+    return null;
+  }
+  return MODEL_VERSION_REQUIREMENTS.find((entry) => entry.matches(model)) ?? null;
+}
+
+export function findChatgptIncompatibleModel(model) {
+  if (!model || typeof model !== "string") {
+    return null;
+  }
+  return CHATGPT_INCOMPATIBLE_MODELS.find((entry) => entry.matches(model)) ?? null;
+}
+
+export function defaultCodexConfigPath(env = process.env) {
+  const codexHome = env?.CODEX_HOME;
+  if (codexHome && String(codexHome).trim()) {
+    return path.join(codexHome, "config.toml");
+  }
+  return path.join(os.homedir(), ".codex", "config.toml");
+}
+
+export function extractTopLevelModel(content) {
+  if (typeof content !== "string" || !content) {
+    return null;
+  }
+  const lines = content.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("[")) break;
+    const doubleQuoted = line.match(/^model\s*=\s*"([^"]*)"/);
+    if (doubleQuoted) {
+      const value = doubleQuoted[1].trim();
+      return value || null;
+    }
+    const singleQuoted = line.match(/^model\s*=\s*'([^']*)'/);
+    if (singleQuoted) {
+      const value = singleQuoted[1].trim();
+      return value || null;
+    }
+  }
+  return null;
+}
+
+export function readPinnedCodexModel(options = {}) {
+  const configPath = options.configPath ?? defaultCodexConfigPath(options.env);
+  let content;
+  try {
+    content = fs.readFileSync(configPath, "utf8");
+  } catch (error) {
+    return null;
+  }
+  return extractTopLevelModel(content);
+}
+
+export function getLatestCodexNpmVersion(options = {}) {
+  const runner = options.runCommand ?? runCommand;
+  const result = runner("npm", ["view", "@openai/codex", "version"], {
+    cwd: options.cwd,
+    env: options.env
+  });
+  if (result.error) {
+    return { available: false, detail: result.error.message ?? String(result.error) };
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || "").trim() || (result.stdout || "").trim() || `exit ${result.status}`;
+    return { available: false, detail };
+  }
+  const version = (result.stdout || "").trim();
+  if (!version) {
+    return { available: false, detail: "no version returned" };
+  }
+  return { available: true, version };
+}
+
+export function buildModelCompatibilityWarnings({
+  pinnedModel,
+  installedVersion,
+  authMethod,
+  latestVersion
+} = {}) {
+  const warnings = [];
+  const installedRaw =
+    !installedVersion
+      ? null
+      : typeof installedVersion === "string"
+      ? installedVersion
+      : installedVersion.raw ?? null;
+
+  if (pinnedModel) {
+    const versionReq = findModelVersionRequirement(pinnedModel);
+    if (versionReq && installedVersion && compareCodexVersions(installedVersion, versionReq.minVersion) < 0) {
+      warnings.push({
+        type: "model-needs-newer-cli",
+        pinnedModel,
+        installedVersion: installedRaw,
+        requiredVersion: versionReq.minVersion,
+        message: `Pinned model "${pinnedModel}" requires Codex CLI >= ${versionReq.minVersion}, but ${installedRaw} is installed. Run \`npm install -g @openai/codex@latest\` and rerun \`/codex:setup\`.`
+      });
+    }
+
+    const chatgptIncompat = findChatgptIncompatibleModel(pinnedModel);
+    if (chatgptIncompat && authMethod === "chatgpt") {
+      warnings.push({
+        type: "model-requires-api-key",
+        pinnedModel,
+        message: `Pinned model "${pinnedModel}" is not supported when Codex is signed in with a ChatGPT account. Either change \`model\` in \`~/.codex/config.toml\` or rerun \`!codex login --with-api-key\`.`
+      });
+    }
+  }
+
+  if (latestVersion && installedVersion && compareCodexVersions(installedVersion, latestVersion) < 0) {
+    warnings.push({
+      type: "codex-cli-outdated",
+      installedVersion: installedRaw,
+      latestVersion,
+      message: `Codex CLI ${installedRaw} is older than the latest published @openai/codex ${latestVersion}. Run \`npm install -g @openai/codex@latest\` to update.`
+    });
+  }
+
+  return warnings;
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {

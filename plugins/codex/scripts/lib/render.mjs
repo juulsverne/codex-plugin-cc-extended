@@ -186,9 +186,26 @@ export function renderSetupReport(report) {
     `- codex: ${report.codex.detail}`,
     `- auth: ${report.auth.detail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
-    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
-    ""
+    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`
   ];
+
+  if (report.pinnedModel) {
+    lines.push(`- pinned model (~/.codex/config.toml): ${report.pinnedModel}`);
+  }
+  if (report.latestCodexVersion) {
+    lines.push(`- latest @openai/codex on npm: ${report.latestCodexVersion}`);
+  } else if (report.latestCodexVersionCheck && !report.latestCodexVersionCheck.available) {
+    lines.push(`- latest @openai/codex on npm: unavailable (${report.latestCodexVersionCheck.detail ?? "unknown error"})`);
+  }
+  lines.push("");
+
+  if (Array.isArray(report.modelWarnings) && report.modelWarnings.length > 0) {
+    lines.push("Warnings:");
+    for (const warning of report.modelWarnings) {
+      lines.push(`- ${warning.message}`);
+    }
+    lines.push("");
+  }
 
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");

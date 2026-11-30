@@ -8,15 +8,19 @@ import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
+    buildModelCompatibilityWarnings,
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
     findLatestTaskThread,
     getCodexAuthStatus,
     getCodexAvailability,
+    getLatestCodexNpmVersion,
     getSessionRuntimeStatus,
     interruptAppServerTurn,
+    parseCodexVersion,
     parseStructuredOutput,
     readOutputSchema,
+    readPinnedCodexModel,
     runAppServerReview,
     runAppServerTurn
   } from "./lib/codex.mjs";
@@ -176,13 +180,33 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
-async function buildSetupReport(cwd, actionsTaken = []) {
+async function buildSetupReport(cwd, actionsTaken = [], options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
   const authStatus = await getCodexAuthStatus(cwd);
   const config = getConfig(workspaceRoot);
+
+  const pinnedModel = options.readPinnedModel
+    ? options.readPinnedModel()
+    : readPinnedCodexModel({ env: process.env });
+
+  const installedVersionInfo = parseCodexVersion(codexStatus.versionRaw ?? codexStatus.detail);
+
+  let latestVersionInfo = null;
+  if (options.checkUpdates) {
+    latestVersionInfo = options.fetchLatestVersion
+      ? options.fetchLatestVersion()
+      : getLatestCodexNpmVersion();
+  }
+
+  const modelWarnings = buildModelCompatibilityWarnings({
+    pinnedModel,
+    installedVersion: installedVersionInfo,
+    authMethod: authStatus.authMethod,
+    latestVersion: latestVersionInfo?.available ? latestVersionInfo.version : null
+  });
 
   const nextSteps = [];
   if (!codexStatus.available) {
@@ -191,6 +215,9 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
+  }
+  for (const warning of modelWarnings) {
+    nextSteps.push(warning.message);
   }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
@@ -204,6 +231,16 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     auth: authStatus,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
+    pinnedModel: pinnedModel ?? null,
+    codexVersion: installedVersionInfo?.raw ?? null,
+    latestCodexVersion: latestVersionInfo?.available ? latestVersionInfo.version : null,
+    latestCodexVersionCheck: latestVersionInfo
+      ? {
+          available: Boolean(latestVersionInfo.available),
+          detail: latestVersionInfo.available ? latestVersionInfo.version : latestVersionInfo.detail ?? null
+        }
+      : null,
+    modelWarnings,
     actionsTaken,
     nextSteps
   };
@@ -212,7 +249,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
+    booleanOptions: ["json", "enable-review-gate", "disable-review-gate", "check-updates"]
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
@@ -231,7 +268,9 @@ async function handleSetup(argv) {
     actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
   }
 
-  const finalReport = await buildSetupReport(cwd, actionsTaken);
+  const finalReport = await buildSetupReport(cwd, actionsTaken, {
+    checkUpdates: Boolean(options["check-updates"])
+  });
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
 }
 
