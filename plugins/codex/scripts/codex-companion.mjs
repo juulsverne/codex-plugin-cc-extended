@@ -20,10 +20,23 @@ import {
     runAppServerReview,
     runAppServerTurn
   } from "./lib/codex.mjs";
+import {
+  buildModelInheritanceNote,
+  evaluateModelCompatibility,
+  parseCodexVersion,
+  readCodexConfigSnapshot
+} from "./lib/codex-config.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
-import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
+import { collectReviewContext, ensureGitRepository, getCurrentBranch, resolveReviewTarget } from "./lib/git.mjs";
+import { resolveAsset } from "./lib/claude-assets.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
+import {
+  defaultPlanPath,
+  readPlanFile,
+  resolvePlanOutputPath,
+  writePlanFile
+} from "./lib/plan-files.mjs";
 import {
   generateJobId,
   getConfig,
@@ -53,6 +66,10 @@ import {
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
+  renderFanoutCleanup,
+  renderFanoutCompare,
+  renderFanoutKickoff,
+  renderPlanResult,
   renderReviewResult,
   renderStoredJobResult,
   renderCancelReport,
@@ -61,6 +78,21 @@ import {
   renderStatusReport,
   renderTaskResult
 } from "./lib/render.mjs";
+import {
+  clearBrokerSession,
+  loadBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession
+} from "./lib/broker-lifecycle.mjs";
+import {
+  collectFanoutDiff,
+  createFanoutWorktrees,
+  loadFanout,
+  removeFanoutWorktrees,
+  saveFanout
+} from "./lib/worktrees.mjs";
+import { runRelief, renderReliefReport } from "./lib/relief.mjs";
+import { installShim, renderShimReport } from "./lib/relief-shim.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
@@ -74,10 +106,17 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
+      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--install-relief-shim [--shim-dir <path>] [--dry-run]] [--json]",
+      "  node scripts/codex-companion.mjs relief [--pick] [--session <id>] [--resume-job <id>] [--fresh] [--model <model>] [--print-only] [--save-to <path>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs use <agent|skill> <name> [--skill <name>] [--background|--wait] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] -- <prompt>",
+      "  node scripts/codex-companion.mjs plan [--output <path>] [--resume|--fresh] [--background|--wait] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] -- <what to plan>",
+      "  node scripts/codex-companion.mjs ask [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] -- <question>",
+      "  node scripts/codex-companion.mjs fanout [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] -- <task>",
+      "  node scripts/codex-companion.mjs fanout compare [<id>]",
+      "  node scripts/codex-companion.mjs fanout cleanup [<id>] [--force]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
@@ -184,6 +223,19 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const authStatus = await getCodexAuthStatus(cwd);
   const config = getConfig(workspaceRoot);
 
+  const codexVersion = parseCodexVersion(codexStatus.detail);
+  const codexConfig = readCodexConfigSnapshot();
+  const compatibility = evaluateModelCompatibility({
+    pinnedModel: codexConfig.pinnedModel,
+    authMethod: authStatus.authMethod
+  });
+  const inheritanceNote = buildModelInheritanceNote(codexConfig.pinnedModel);
+
+  const warnings = [];
+  for (const warning of compatibility.warnings) {
+    warnings.push(warning);
+  }
+
   const nextSteps = [];
   if (!codexStatus.available) {
     nextSteps.push("Install Codex with `npm install -g @openai/codex`.");
@@ -192,16 +244,30 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
   }
+  if (inheritanceNote && compatibility.warnings.length === 0) {
+    nextSteps.push(inheritanceNote);
+  }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
   }
 
   return {
-    ready: nodeStatus.available && codexStatus.available && authStatus.loggedIn,
+    ready:
+      nodeStatus.available &&
+      codexStatus.available &&
+      authStatus.loggedIn &&
+      compatibility.warnings.every((warning) => warning.severity !== "error"),
     node: nodeStatus,
     npm: npmStatus,
-    codex: codexStatus,
+    codex: { ...codexStatus, version: codexVersion },
     auth: authStatus,
+    codexConfig: {
+      configPath: codexConfig.configPath,
+      configExists: codexConfig.configExists,
+      pinnedModel: codexConfig.pinnedModel,
+      pinnedReasoningEffort: codexConfig.pinnedReasoningEffort
+    },
+    compatibilityWarnings: warnings,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
@@ -211,8 +277,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
+    valueOptions: ["cwd", "shim-dir"],
+    booleanOptions: ["json", "enable-review-gate", "disable-review-gate", "install-relief-shim", "dry-run"]
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
@@ -222,6 +288,7 @@ async function handleSetup(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const actionsTaken = [];
+  let shimReport = null;
 
   if (options["enable-review-gate"]) {
     setConfig(workspaceRoot, "stopReviewGate", true);
@@ -231,8 +298,75 @@ async function handleSetup(argv) {
     actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
   }
 
+  if (options["install-relief-shim"]) {
+    const companionPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
+    shimReport = installShim({
+      companionPath,
+      binDir: options["shim-dir"] ? path.resolve(cwd, options["shim-dir"]) : undefined,
+      dryRun: Boolean(options["dry-run"]),
+      nodePath: process.execPath
+    });
+    actionsTaken.push(
+      shimReport.dryRun
+        ? `[dry-run] codex-relief shim would be written to ${shimReport.targetPath}.`
+        : `Wrote codex-relief shim to ${shimReport.targetPath}.`
+    );
+  }
+
   const finalReport = await buildSetupReport(cwd, actionsTaken);
-  outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
+  if (shimReport) {
+    finalReport.reliefShim = shimReport;
+  }
+
+  if (options.json) {
+    outputResult(finalReport, true);
+    return;
+  }
+
+  const rendered = renderSetupReport(finalReport);
+  const shimRendered = shimReport ? renderShimReport(shimReport) : "";
+  outputResult(`${rendered}${shimRendered}`, false);
+}
+
+async function handleRelief(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "session", "resume-job", "model", "save-to", "max-turns", "max-chars", "codex-bin"],
+    booleanOptions: ["pick", "fresh", "print-only", "json"]
+  });
+
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional argument: ${positionals[0]}`);
+  }
+  if (options["resume-job"] && options.fresh) {
+    throw new Error("Choose either --resume-job <id> or --fresh, not both.");
+  }
+
+  const cwd = resolveCommandCwd(options);
+  const report = await runRelief({
+    cwd,
+    rootDir: ROOT_DIR,
+    session: options.session ?? null,
+    pick: Boolean(options.pick),
+    resumeJob: options["resume-job"] ?? null,
+    fresh: Boolean(options.fresh),
+    model: options.model ? normalizeRequestedModel(options.model) : null,
+    savePath: options["save-to"] ? path.resolve(cwd, options["save-to"]) : null,
+    maxRecentTurns: options["max-turns"] ? Number.parseInt(options["max-turns"], 10) : undefined,
+    maxBriefingChars: options["max-chars"] ? Number.parseInt(options["max-chars"], 10) : undefined,
+    printOnly: Boolean(options["print-only"]),
+    json: Boolean(options.json),
+    codexBin: options["codex-bin"] ?? null
+  });
+
+  if (options.json) {
+    outputResult(report, true);
+  } else {
+    outputResult(renderReliefReport(report), false);
+  }
+
+  if (report.mode === "interactive" && Number.isFinite(report.codexExitCode) && report.codexExitCode !== 0) {
+    process.exitCode = report.codexExitCode;
+  }
 }
 
 function buildAdversarialReviewPrompt(context, focusText) {
@@ -464,8 +598,8 @@ async function executeTaskRun(request) {
     resumeLast: request.resumeLast
   });
 
-  let resumeThreadId = null;
-  if (request.resumeLast) {
+  let resumeThreadId = request.resumeThreadId ?? null;
+  if (!resumeThreadId && request.resumeLast) {
     const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
     });
@@ -550,6 +684,22 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   };
 }
 
+function buildUseRunMetadata({ primaryAsset = null, extraSkill = null, prompt, resumeLast = false }) {
+  if (resumeLast && !primaryAsset) {
+    return {
+      title: "Codex Use Resume",
+      summary: shorten(prompt || DEFAULT_CONTINUE_PROMPT)
+    };
+  }
+
+  const assetLabel = primaryAsset ? `${primaryAsset.kind} ${primaryAsset.qualifiedName}` : "Claude asset";
+  const skillLabel = extraSkill ? ` + skill ${extraSkill.qualifiedName}` : "";
+  return {
+    title: "Codex Use",
+    summary: shorten(`${assetLabel}${skillLabel}: ${prompt || DEFAULT_CONTINUE_PROMPT}`)
+  };
+}
+
 function renderQueuedTaskLaunch(payload) {
   return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress.\n`;
 }
@@ -558,10 +708,25 @@ function getJobKindLabel(kind, jobClass) {
   if (kind === "adversarial-review") {
     return "adversarial-review";
   }
+  if (kind === "use") {
+    return "use";
+  }
+  if (kind === "plan") {
+    return "plan";
+  }
+  if (kind === "ask") {
+    return "ask";
+  }
+  if (kind === "fanout") {
+    return "fanout";
+  }
+  if (kind === "fanout-judge") {
+    return "fanout-judge";
+  }
   return jobClass === "review" ? "review" : "rescue";
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false }) {
+function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, metadata = {} }) {
   return createJobRecord({
     id: generateJobId(prefix),
     kind,
@@ -570,7 +735,8 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
     workspaceRoot,
     jobClass,
     summary,
-    write
+    write,
+    ...metadata
   });
 }
 
@@ -595,6 +761,83 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
     jobClass: "task",
     summary: taskMetadata.summary,
     write
+  });
+}
+
+function buildUseJob(workspaceRoot, useMetadata, write, assetMetadata = {}) {
+  return createCompanionJob({
+    prefix: "use",
+    kind: "use",
+    title: useMetadata.title,
+    workspaceRoot,
+    jobClass: "task",
+    summary: useMetadata.summary,
+    write,
+    metadata: {
+      reviewGateExempt: true,
+      importedAsset: assetMetadata.importedAsset ?? null,
+      importedSkills: assetMetadata.importedSkills ?? []
+    }
+  });
+}
+
+function buildPlanJob(workspaceRoot, metadata, planPath) {
+  return createCompanionJob({
+    prefix: "plan",
+    kind: "plan",
+    title: "Codex Plan",
+    workspaceRoot,
+    jobClass: "task",
+    summary: metadata.summary,
+    write: false,
+    metadata: {
+      planPath
+    }
+  });
+}
+
+function buildAskJob(workspaceRoot, question) {
+  return createCompanionJob({
+    prefix: "ask",
+    kind: "ask",
+    title: "Codex Ask",
+    workspaceRoot,
+    jobClass: "task",
+    summary: shorten(question || "Question"),
+    write: false
+  });
+}
+
+function buildFanoutJob(workspaceRoot, record) {
+  return createCompanionJob({
+    prefix: "fanout",
+    kind: "fanout",
+    title: "Codex Fanout",
+    workspaceRoot,
+    jobClass: "task",
+    summary: shorten(record.task || "Fanout task"),
+    write: true,
+    metadata: {
+      reviewGateExempt: true,
+      fanoutId: record.id,
+      fanoutRole: "codex"
+    }
+  });
+}
+
+function buildFanoutJudgeJob(workspaceRoot, record) {
+  return createCompanionJob({
+    prefix: "judge",
+    kind: "fanout-judge",
+    title: "Codex Fanout Judge",
+    workspaceRoot,
+    jobClass: "task",
+    summary: `Judge fanout ${record.id}`,
+    write: false,
+    metadata: {
+      reviewGateExempt: true,
+      fanoutId: record.id
+    }
   });
 }
 
@@ -623,6 +866,141 @@ function requireTaskRequest(prompt, resumeLast) {
   if (!prompt && !resumeLast) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
+}
+
+function splitUseArgv(argv) {
+  const tokens = normalizeArgv(argv);
+  const separatorIndex = tokens.indexOf("--");
+  if (separatorIndex === -1) {
+    return {
+      commandTokens: tokens,
+      taskTokens: []
+    };
+  }
+  return {
+    commandTokens: tokens.slice(0, separatorIndex),
+    taskTokens: tokens.slice(separatorIndex + 1)
+  };
+}
+
+function formatImportedSkillBlock(skillAsset) {
+  if (!skillAsset) {
+    return "";
+  }
+  return [
+    "<extra_imported_skill>",
+    `name: ${skillAsset.qualifiedName}`,
+    `source: ${skillAsset.source}`,
+    "",
+    "frontmatter:",
+    "```yaml",
+    skillAsset.frontmatterRaw || "",
+    "```",
+    "",
+    "content:",
+    skillAsset.body,
+    "</extra_imported_skill>"
+  ].join("\n");
+}
+
+function buildUsePrompt({ primaryAsset, extraSkill = null, taskText, write }) {
+  const template = loadPromptTemplate(ROOT_DIR, "use-wrapper");
+  return interpolateTemplate(template, {
+    ASSET_KIND: primaryAsset.kind,
+    ASSET_NAME: primaryAsset.qualifiedName,
+    ASSET_SOURCE: primaryAsset.source,
+    ASSET_FRONTMATTER: primaryAsset.frontmatterRaw || "",
+    ASSET_BODY: primaryAsset.body,
+    EXTRA_SKILL_BLOCK: formatImportedSkillBlock(extraSkill),
+    USER_TASK: taskText,
+    WRITE_HINT: write ? "workspace-write authorized" : "read-only advisory"
+  });
+}
+
+function buildRepoHint(cwd) {
+  const basename = path.basename(resolveWorkspaceRoot(cwd));
+  let branch = "unknown";
+  try {
+    branch = getCurrentBranch(cwd);
+  } catch {
+    branch = "unknown";
+  }
+  return `${basename} on ${branch}`;
+}
+
+function buildPlanPrompt({ cwd, taskText, existingPlan = "" }) {
+  const template = loadPromptTemplate(ROOT_DIR, "plan");
+  return interpolateTemplate(template, {
+    USER_TASK: taskText,
+    REPO_HINT: buildRepoHint(cwd),
+    EXISTING_PLAN: existingPlan.trim() || "(none)"
+  });
+}
+
+function buildAskPrompt({ cwd, question }) {
+  const template = loadPromptTemplate(ROOT_DIR, "ask");
+  return interpolateTemplate(template, {
+    USER_QUESTION: question,
+    REPO_HINT: buildRepoHint(cwd)
+  });
+}
+
+function buildFanoutTaskPrompt({ cwd, record }) {
+  const template = loadPromptTemplate(ROOT_DIR, "fanout-task");
+  return interpolateTemplate(template, {
+    FANOUT_ID: record.id,
+    REPO_HINT: buildRepoHint(cwd),
+    TASK: record.task
+  });
+}
+
+function buildFanoutJudgePrompt({ record, codexDiff, claudeDiff }) {
+  const template = loadPromptTemplate(ROOT_DIR, "fanout-judge");
+  return interpolateTemplate(template, {
+    TASK: record.task,
+    CODEX_DIFF: codexDiff.patch || "(no diff)",
+    CLAUDE_DIFF: claudeDiff.patch || "(no diff)",
+    CODEX_TESTS: "(not captured)",
+    CLAUDE_TESTS: "(not captured)"
+  });
+}
+
+function findLatestPlanJob(workspaceRoot) {
+  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
+  return jobs.find((job) => job.kind === "plan" && job.threadId && job.planPath) ?? null;
+}
+
+async function executePlanRun(request) {
+  const execution = await executeTaskRun({
+    ...request,
+    write: false
+  });
+
+  if (execution.exitStatus === 0) {
+    writePlanFile(request.planPath, execution.payload.rawOutput);
+  }
+
+  return {
+    ...execution,
+    payload: {
+      ...execution.payload,
+      planPath: request.planPath
+    },
+    rendered: renderPlanResult(
+      {
+        rawOutput: execution.payload.rawOutput,
+        failureMessage: execution.payload.failureMessage,
+        reasoningSummary: execution.payload.reasoningSummary
+      },
+      {
+        planPath: request.planPath,
+        reasoningSummary: execution.payload.reasoningSummary
+      }
+    ),
+    summary: execution.exitStatus === 0 ? `Plan written to ${request.planPath}` : execution.summary,
+    jobTitle: "Codex Plan",
+    write: false
+  };
 }
 
 async function runForegroundCommand(job, runner, options = {}) {
@@ -792,6 +1170,420 @@ async function handleTask(argv) {
   );
 }
 
+async function handleUse(argv) {
+  const { commandTokens, taskTokens } = splitUseArgv(argv);
+  const { options, positionals } = parseCommandInput(commandTokens, {
+    valueOptions: ["skill", "model", "effort", "cwd"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+
+  if (options.background && options.wait) {
+    throw new Error("Choose either --background or --wait.");
+  }
+
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const resumeLast = Boolean(options["resume-last"] || options.resume);
+  const fresh = Boolean(options.fresh);
+  if (resumeLast && fresh) {
+    throw new Error("Choose either --resume/--resume-last or --fresh.");
+  }
+
+  const write = Boolean(options.write);
+  const taskText = (taskTokens.length > 0 ? taskTokens : positionals.slice(2)).join(" ") || readStdinIfPiped();
+  let primaryAsset = null;
+  let extraSkill = null;
+  let prompt = taskText;
+
+  if (positionals.length >= 2) {
+    const [kind, name] = positionals;
+    if (kind !== "agent" && kind !== "skill") {
+      throw new Error('First argument must be "agent" or "skill".');
+    }
+    if (kind === "skill" && options.skill) {
+      throw new Error("--skill can only be used with an agent primary asset.");
+    }
+
+    primaryAsset = resolveAsset({ kind, name, cwd });
+    if (options.skill) {
+      extraSkill = resolveAsset({ kind: "skill", name: options.skill, cwd });
+    }
+    if (!taskText && !resumeLast) {
+      throw new Error("Provide task text after --, pipe stdin, or use --resume-last.");
+    }
+    prompt = buildUsePrompt({
+      primaryAsset,
+      extraSkill,
+      taskText,
+      write
+    });
+  } else if (!resumeLast) {
+    throw new Error("Usage: use <agent|skill> <name> [options] -- <task>");
+  }
+
+  if (!primaryAsset) {
+    requireTaskRequest(prompt, resumeLast);
+  }
+
+  const useMetadata = buildUseRunMetadata({
+    primaryAsset,
+    extraSkill,
+    prompt: taskText,
+    resumeLast
+  });
+  const job = buildUseJob(workspaceRoot, useMetadata, write, {
+    importedAsset: primaryAsset
+      ? {
+          kind: primaryAsset.kind,
+          name: primaryAsset.qualifiedName,
+          source: primaryAsset.source,
+          path: primaryAsset.path
+        }
+      : null,
+    importedSkills: extraSkill
+      ? [
+          {
+            name: extraSkill.qualifiedName,
+            source: extraSkill.source,
+            path: extraSkill.path
+          }
+        ]
+      : []
+  });
+
+  if (options.background) {
+    ensureCodexAvailable(cwd);
+    requireTaskRequest(prompt, resumeLast);
+    const request = buildTaskRequest({
+      cwd,
+      model,
+      effort,
+      prompt,
+      write,
+      resumeLast,
+      jobId: job.id
+    });
+    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
+    return;
+  }
+
+  await runForegroundCommand(
+    job,
+    (progress) =>
+      executeTaskRun({
+        cwd,
+        model,
+        effort,
+        prompt,
+        write,
+        resumeLast,
+        jobId: job.id,
+        onProgress: progress
+      }),
+    { json: options.json }
+  );
+}
+
+async function handlePlan(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["output", "model", "effort", "cwd"],
+    booleanOptions: ["json", "resume-last", "resume", "fresh", "background", "wait"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+
+  if (options.background && options.wait) {
+    throw new Error("Choose either --background or --wait.");
+  }
+
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const resumeLast = Boolean(options["resume-last"] || options.resume);
+  const fresh = Boolean(options.fresh);
+  if (resumeLast && fresh) {
+    throw new Error("Choose either --resume/--resume-last or --fresh.");
+  }
+
+  const taskText = positionals.join(" ") || readStdinIfPiped();
+  if (!taskText && !resumeLast) {
+    throw new Error("Provide plan text after --, pipe stdin, or use --resume.");
+  }
+
+  let existingPlan = "";
+  let resumeThreadId = null;
+  let planPath = options.output ? resolvePlanOutputPath(cwd, options.output) : null;
+  const latestPlan = resumeLast ? findLatestPlanJob(workspaceRoot) : null;
+  if (resumeLast) {
+    if (!latestPlan) {
+      throw new Error("No previous Codex plan thread was found for this repository.");
+    }
+    resumeThreadId = latestPlan.threadId;
+    planPath = planPath ?? latestPlan.planPath;
+    if (!fs.existsSync(latestPlan.planPath)) {
+      throw new Error(`Cannot resume plan because the plan file is missing: ${latestPlan.planPath}`);
+    }
+    existingPlan = readPlanFile(latestPlan.planPath);
+  }
+
+  const requestedTask = taskText || "Refine the existing implementation plan.";
+  planPath = planPath ?? defaultPlanPath(cwd, requestedTask);
+  const prompt = buildPlanPrompt({
+    cwd,
+    taskText: requestedTask,
+    existingPlan
+  });
+  const job = buildPlanJob(workspaceRoot, { summary: shorten(requestedTask || "Plan") }, planPath);
+  const request = {
+    cwd,
+    model,
+    effort,
+    prompt,
+    write: false,
+    resumeLast: false,
+    resumeThreadId,
+    jobId: job.id,
+    planPath
+  };
+
+  if (options.background) {
+    ensureCodexAvailable(cwd);
+    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
+    return;
+  }
+
+  await runForegroundCommand(job, (progress) => executePlanRun({ ...request, onProgress: progress }), {
+    json: options.json
+  });
+}
+
+async function handleAsk(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["model", "effort", "cwd"],
+    booleanOptions: ["json"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const question = positionals.join(" ") || readStdinIfPiped();
+  if (!question) {
+    throw new Error("Provide a question after -- or pipe stdin.");
+  }
+
+  const prompt = buildAskPrompt({ cwd, question });
+  const job = buildAskJob(workspaceRoot, question);
+  await runForegroundCommand(
+    job,
+    (progress) =>
+      executeTaskRun({
+        cwd,
+        model,
+        effort,
+        prompt,
+        write: false,
+        resumeLast: false,
+        jobId: job.id,
+        onProgress: progress
+      }),
+    { json: options.json }
+  );
+}
+
+async function handleFanout(argv) {
+  const tokens = normalizeArgv(argv);
+  const subcommand = tokens[0];
+  if (subcommand === "compare") {
+    return handleFanoutCompare(tokens.slice(1));
+  }
+  if (subcommand === "cleanup") {
+    return handleFanoutCleanup(tokens.slice(1));
+  }
+  return handleFanoutKickoff(tokens);
+}
+
+async function handleFanoutKickoff(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["model", "effort", "cwd"],
+    booleanOptions: ["json", "allow-dirty"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const task = positionals.join(" ") || readStdinIfPiped();
+  if (!task) {
+    throw new Error("Provide a fanout task after -- or pipe stdin.");
+  }
+
+  ensureCodexAvailable(cwd);
+  const record = createFanoutWorktrees({
+    cwd,
+    task,
+    allowDirty: Boolean(options["allow-dirty"])
+  });
+  const job = buildFanoutJob(workspaceRoot, record);
+  const prompt = buildFanoutTaskPrompt({ cwd: record.codexWorktree, record });
+  const request = buildTaskRequest({
+    cwd: record.codexWorktree,
+    model,
+    effort,
+    prompt,
+    write: true,
+    resumeLast: false,
+    jobId: job.id
+  });
+  const { payload } = enqueueBackgroundTask(cwd, job, request);
+  const saved = saveFanout(workspaceRoot, {
+    ...record,
+    codexJobId: payload.jobId
+  });
+  const result = {
+    ...saved,
+    codexJobId: payload.jobId
+  };
+  outputCommandResult(result, renderFanoutKickoff(result), options.json);
+}
+
+function ensureFanoutReadyForCompare(workspaceRoot, record) {
+  if (!fs.existsSync(record.codexWorktree) || !fs.existsSync(record.claudeWorktree)) {
+    throw new Error(`Fanout ${record.id} worktrees are missing. Run /codex:fanout cleanup ${record.id} --force.`);
+  }
+  const codexJob = listJobs(workspaceRoot).find((job) => job.id === record.codexJobId);
+  if (codexJob && (codexJob.status === "queued" || codexJob.status === "running")) {
+    throw new Error(`Codex fanout job ${codexJob.id} is still ${codexJob.status}. Use /codex:status ${codexJob.id}.`);
+  }
+}
+
+async function executeFanoutJudgeRun(request) {
+  const judge = await executeTaskRun({
+    cwd: request.cwd,
+    model: request.model,
+    effort: request.effort,
+    prompt: request.prompt,
+    write: false,
+    resumeLast: false,
+    jobId: request.jobId,
+    onProgress: request.onProgress
+  });
+  const judgeText = judge.payload.rawOutput;
+  return {
+    ...judge,
+    payload: {
+      ...judge.payload,
+      fanoutId: request.record.id,
+      comparison: request.comparison,
+      judgeText
+    },
+    rendered: renderFanoutCompare(request.comparison, judgeText),
+    summary: `Judged fanout ${request.record.id}`,
+    jobTitle: "Codex Fanout Judge",
+    write: false
+  };
+}
+
+async function handleFanoutCompare(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "model", "effort"],
+    booleanOptions: ["json"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const record = loadFanout(workspaceRoot, positionals[0] ?? null);
+  ensureFanoutReadyForCompare(workspaceRoot, record);
+
+  const codexDiff = collectFanoutDiff(workspaceRoot, record, "codex");
+  const claudeDiff = collectFanoutDiff(workspaceRoot, record, "claude");
+  const comparison = {
+    id: record.id,
+    task: record.task,
+    baseSha: record.baseSha,
+    codex: codexDiff,
+    claude: claudeDiff
+  };
+  const prompt = buildFanoutJudgePrompt({ record, codexDiff, claudeDiff });
+  const job = buildFanoutJudgeJob(workspaceRoot, record);
+  const { logFile, progress } = createTrackedProgress(job, {
+    stderr: !options.json
+  });
+  const execution = await runTrackedJob(
+    job,
+    () =>
+      executeFanoutJudgeRun({
+        cwd,
+        model,
+        effort,
+        prompt,
+        jobId: job.id,
+        record,
+        comparison,
+        onProgress: progress
+      }),
+    { logFile }
+  );
+  outputResult(options.json ? execution.payload : execution.rendered, options.json);
+  if (execution.exitStatus !== 0) {
+    process.exitCode = execution.exitStatus;
+  }
+}
+
+async function shutdownBrokerForCwd(cwd) {
+  const brokerSession = loadBrokerSession(cwd);
+  if (!brokerSession) {
+    return;
+  }
+  if (brokerSession.endpoint) {
+    await sendBrokerShutdown(brokerSession.endpoint);
+  }
+  teardownBrokerSession({
+    endpoint: brokerSession.endpoint ?? null,
+    pidFile: brokerSession.pidFile ?? null,
+    logFile: brokerSession.logFile ?? null,
+    sessionDir: brokerSession.sessionDir ?? null,
+    pid: brokerSession.pid ?? null,
+    killProcess: terminateProcessTree
+  });
+  clearBrokerSession(cwd);
+}
+
+async function handleFanoutCleanup(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json", "force"]
+  });
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const record = loadFanout(workspaceRoot, positionals[0] ?? null);
+  await shutdownBrokerForCwd(record.codexWorktree);
+  await shutdownBrokerForCwd(record.claudeWorktree);
+  const report = removeFanoutWorktrees(workspaceRoot, record, {
+    force: Boolean(options.force)
+  });
+  outputCommandResult(report, renderFanoutCleanup(report), options.json);
+}
+
 async function handleTaskWorker(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
@@ -822,6 +1614,7 @@ async function handleTaskWorker(argv) {
       logFile: storedJob.logFile ?? null
     }
   );
+  const runner = storedJob.kind === "plan" ? executePlanRun : executeTaskRun;
   await runTrackedJob(
     {
       ...storedJob,
@@ -829,7 +1622,7 @@ async function handleTaskWorker(argv) {
       logFile
     },
     () =>
-      executeTaskRun({
+      runner({
         ...request,
         onProgress: progress
       }),
@@ -999,6 +1792,21 @@ async function main() {
       break;
     case "task":
       await handleTask(argv);
+      break;
+    case "use":
+      await handleUse(argv);
+      break;
+    case "plan":
+      await handlePlan(argv);
+      break;
+    case "ask":
+      await handleAsk(argv);
+      break;
+    case "fanout":
+      await handleFanout(argv);
+      break;
+    case "relief":
+      await handleRelief(argv);
       break;
     case "task-worker":
       await handleTaskWorker(argv);

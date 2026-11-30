@@ -1,3 +1,5 @@
+import { formatCodexErrorBlock, parseCodexErrorEnvelope, tryParseEmbeddedCodexError } from "./codex-errors.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -175,6 +177,13 @@ function appendReasoningSection(lines, reasoningSummary) {
 }
 
 export function renderSetupReport(report) {
+  const codexConfig = report.codexConfig ?? {};
+  const pinnedModelDetail = codexConfig.pinnedModel
+    ? `pinned model "${codexConfig.pinnedModel}" (from ${codexConfig.configPath})`
+    : codexConfig.configExists
+      ? `no model pinned (${codexConfig.configPath})`
+      : "no ~/.codex/config.toml present";
+
   const lines = [
     "# Codex Setup",
     "",
@@ -185,10 +194,21 @@ export function renderSetupReport(report) {
     `- npm: ${report.npm.detail}`,
     `- codex: ${report.codex.detail}`,
     `- auth: ${report.auth.detail}`,
+    `- codex config: ${pinnedModelDetail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
     `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
     ""
   ];
+
+  const compatWarnings = Array.isArray(report.compatibilityWarnings) ? report.compatibilityWarnings : [];
+  if (compatWarnings.length > 0) {
+    lines.push("Compatibility warnings:");
+    for (const warning of compatWarnings) {
+      const tag = warning.severity === "error" ? "!" : "*";
+      lines.push(`- [${tag}] ${warning.message}`);
+    }
+    lines.push("");
+  }
 
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
@@ -210,6 +230,13 @@ export function renderSetupReport(report) {
 
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
+    const codexError = tryParseEmbeddedCodexError(parsedResult.parseError);
+    if (codexError) {
+      const lines = [`# Codex ${meta.reviewLabel}`, "", formatCodexErrorBlock(codexError)];
+      appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
+      return `${lines.join("\n").trimEnd()}\n`;
+    }
+
     const lines = [
       `# Codex ${meta.reviewLabel}`,
       "",
@@ -300,10 +327,15 @@ export function renderNativeReviewResult(result, meta) {
   } else if (result.status === 0) {
     lines.push("Codex review completed without any stdout output.");
   } else {
-    lines.push("Codex review failed.");
+    const codexError = tryParseEmbeddedCodexError(stderr);
+    if (codexError) {
+      lines.push(formatCodexErrorBlock(codexError));
+    } else {
+      lines.push("Codex review failed.");
+    }
   }
 
-  if (stderr) {
+  if (stderr && !tryParseEmbeddedCodexError(stderr)) {
     lines.push("", "stderr:", "", "```text", stderr, "```");
   }
 
@@ -318,8 +350,129 @@ export function renderTaskResult(parsedResult, meta) {
     return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  const failureMessage = String(parsedResult?.failureMessage ?? "").trim();
+  const codexError = failureMessage ? tryParseEmbeddedCodexError(failureMessage) : null;
+  if (codexError) {
+    return `${formatCodexErrorBlock(codexError)}\n`;
+  }
+
+  const message = failureMessage || "Codex did not return a final message.";
   return `${message}\n`;
+}
+
+export function renderPlanResult(parsedResult, meta) {
+  const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput.trimEnd() : "";
+  const lines = [
+    "# Codex Plan",
+    "",
+    `Plan written to: ${meta.planPath}`,
+    ""
+  ];
+
+  if (rawOutput) {
+    lines.push(rawOutput);
+  } else {
+    const failureMessage = String(parsedResult?.failureMessage ?? "").trim();
+    const codexError = failureMessage ? tryParseEmbeddedCodexError(failureMessage) : null;
+    if (codexError) {
+      lines.push(formatCodexErrorBlock(codexError));
+    } else if (failureMessage) {
+      lines.push(failureMessage);
+    } else {
+      lines.push("Codex did not return a plan body.");
+    }
+  }
+
+  appendReasoningSection(lines, meta.reasoningSummary);
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderFanoutKickoff(payload) {
+  const lines = [
+    `# Codex Fanout ${payload.id}`,
+    "",
+    `Codex job: ${payload.codexJobId}`,
+    "",
+    `Codex worktree: ${payload.codexWorktree}`,
+    `Codex branch: ${payload.codexBranch}`,
+    `Claude worktree: ${payload.claudeWorktree}`,
+    `Claude branch: ${payload.claudeBranch}`,
+    "",
+    `Fanout ${payload.id} is live. Codex is working in ${payload.codexWorktree} on branch ${payload.codexBranch}.`,
+    "",
+    "Your role is the Claude side. Switch to the Claude worktree, perform the same task, and commit your work to the Claude branch.",
+    "",
+    `When both attempts finish, run /codex:fanout compare ${payload.id}.`
+  ];
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function renderDiffSide(lines, diff) {
+  lines.push(`## ${diff.role === "codex" ? "Codex" : "Claude"}`);
+  lines.push("");
+  lines.push(`Branch: ${diff.branch}`);
+  lines.push(`Range: ${diff.range}`);
+  lines.push("");
+  lines.push("Files:");
+  if (diff.fileList.length === 0) {
+    lines.push("- (none)");
+  } else {
+    for (const file of diff.fileList) {
+      lines.push(`- ${file}`);
+    }
+  }
+  lines.push("");
+  lines.push("Diffstat:");
+  lines.push("```text");
+  lines.push(diff.diffstat || "(none)");
+  lines.push("```");
+  lines.push("");
+  lines.push("Patch:");
+  lines.push("```diff");
+  lines.push(diff.patch || "(none)");
+  if (diff.truncated) {
+    lines.push("\n... truncated ...");
+  }
+  lines.push("```", "");
+}
+
+export function renderFanoutCompare(comparison, judgeText) {
+  const lines = [
+    `# Codex Fanout Compare ${comparison.id}`,
+    "",
+    `Task: ${comparison.task}`,
+    `Base: ${comparison.baseSha}`,
+    ""
+  ];
+
+  renderDiffSide(lines, comparison.codex);
+  renderDiffSide(lines, comparison.claude);
+
+  lines.push("## Judge");
+  lines.push("");
+  lines.push(String(judgeText ?? "").trim() || "No judge verdict was returned.");
+  lines.push("");
+  lines.push("## Merge Suggestions");
+  lines.push("");
+  lines.push(`To take Codex's side:   git merge ${comparison.codex.branch}`);
+  lines.push(`To take Claude's side:  git merge ${comparison.claude.branch}`);
+  lines.push(`Then run /codex:fanout cleanup ${comparison.id}`);
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderFanoutCleanup(report) {
+  const lines = [`# Codex Fanout Cleanup ${report.id}`, ""];
+  lines.push("Worktrees:");
+  for (const entry of report.worktrees) {
+    lines.push(`- ${entry.path}: ${entry.removed ? "removed" : entry.message}`);
+  }
+  lines.push("", "Branches:");
+  for (const entry of report.branches) {
+    lines.push(`- ${entry.branch}: ${entry.removed ? "removed" : entry.message}`);
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
 }
 
 export function renderStatusReport(report) {

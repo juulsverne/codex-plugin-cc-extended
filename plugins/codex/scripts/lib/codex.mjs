@@ -37,6 +37,7 @@
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { tryParseEmbeddedCodexError } from "./codex-errors.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -530,7 +531,14 @@ function applyTurnNotification(state, message) {
       break;
     case "error":
       state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+      {
+        const rawMessage = message.params.error?.message ?? "";
+        const parsed = tryParseEmbeddedCodexError(rawMessage);
+        const friendly = parsed
+          ? `Codex error${parsed.status != null ? ` (${parsed.status})` : ""}: ${parsed.message}`
+          : `Codex error: ${rawMessage}`;
+        emitProgress(state.onProgress, friendly, "failed");
+      }
       break;
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
