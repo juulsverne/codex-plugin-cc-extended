@@ -1,3 +1,26 @@
+import { formatCodexError, parseCodexErrorEnvelope } from "./codex-errors.mjs";
+
+function formatFailureBlock(failureMessage, codexError) {
+  if (codexError) {
+    const formatted = formatCodexError(codexError);
+    if (formatted) {
+      return formatted;
+    }
+  }
+
+  const text = String(failureMessage ?? "").trim();
+  if (!text) {
+    return null;
+  }
+
+  const parsed = parseCodexErrorEnvelope(text);
+  if (parsed) {
+    return formatCodexError(parsed);
+  }
+
+  return text;
+}
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -210,6 +233,22 @@ export function renderSetupReport(report) {
 
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
+    const failureBlock = formatFailureBlock(parsedResult.failureMessage, parsedResult.codexError);
+    const codexErrorBlock =
+      parsedResult.codexError ||
+      parseCodexErrorEnvelope(parsedResult.failureMessage) ||
+      parseCodexErrorEnvelope(parsedResult.parseError);
+
+    if (codexErrorBlock) {
+      const lines = [
+        `# Codex ${meta.reviewLabel}`,
+        "",
+        failureBlock ?? formatCodexError(codexErrorBlock)
+      ];
+      appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
+      return `${lines.join("\n").trimEnd()}\n`;
+    }
+
     const lines = [
       `# Codex ${meta.reviewLabel}`,
       "",
@@ -300,10 +339,15 @@ export function renderNativeReviewResult(result, meta) {
   } else if (result.status === 0) {
     lines.push("Codex review completed without any stdout output.");
   } else {
-    lines.push("Codex review failed.");
+    const failureBlock = formatFailureBlock(stderr, result.codexError);
+    if (failureBlock && (result.codexError || parseCodexErrorEnvelope(stderr))) {
+      lines.push(failureBlock);
+    } else {
+      lines.push("Codex review failed.");
+    }
   }
 
-  if (stderr) {
+  if (stderr && !(result.codexError || parseCodexErrorEnvelope(stderr))) {
     lines.push("", "stderr:", "", "```text", stderr, "```");
   }
 
@@ -318,7 +362,8 @@ export function renderTaskResult(parsedResult, meta) {
     return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  const failureBlock = formatFailureBlock(parsedResult?.failureMessage, parsedResult?.codexError);
+  const message = failureBlock ?? "Codex did not return a final message.";
   return `${message}\n`;
 }
 

@@ -20,6 +20,7 @@ import {
     runAppServerReview,
     runAppServerTurn
   } from "./lib/codex.mjs";
+import { formatCodexError, parseCodexErrorEnvelope } from "./lib/codex-errors.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
@@ -369,6 +370,10 @@ async function executeReviewRun(request) {
       model: request.model,
       onProgress: request.onProgress
     });
+    const codexError =
+      parseCodexErrorEnvelope(result.error?.message) ??
+      parseCodexErrorEnvelope(result.error) ??
+      parseCodexErrorEnvelope(result.stderr);
     const payload = {
       review: reviewName,
       target,
@@ -379,13 +384,15 @@ async function executeReviewRun(request) {
         stderr: result.stderr,
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
-      }
+      },
+      codexError
     };
     const rendered = renderNativeReviewResult(
       {
         status: result.status,
         stdout: result.reviewText,
-        stderr: result.stderr
+        stderr: result.stderr,
+        codexError
       },
       { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
     );
@@ -416,6 +423,11 @@ async function executeReviewRun(request) {
     status: result.status,
     failureMessage: result.error?.message ?? result.stderr
   });
+  const codexError =
+    parseCodexErrorEnvelope(result.error?.message) ??
+    parseCodexErrorEnvelope(result.error) ??
+    parseCodexErrorEnvelope(result.stderr) ??
+    parseCodexErrorEnvelope(parsed.failureMessage);
   const payload = {
     review: reviewName,
     target,
@@ -434,7 +446,8 @@ async function executeReviewRun(request) {
     result: parsed.parsed,
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    codexError
   };
 
   return {
@@ -442,7 +455,7 @@ async function executeReviewRun(request) {
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
-    rendered: renderReviewResult(parsed, {
+    rendered: renderReviewResult({ ...parsed, codexError }, {
       reviewLabel: reviewName,
       targetLabel: context.target.label,
       reasoningSummary: result.reasoningSummary
@@ -493,10 +506,15 @@ async function executeTaskRun(request) {
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.error?.message ?? result.stderr ?? "";
+  const codexError =
+    parseCodexErrorEnvelope(result.error?.message) ??
+    parseCodexErrorEnvelope(result.error) ??
+    parseCodexErrorEnvelope(result.stderr);
   const rendered = renderTaskResult(
     {
       rawOutput,
       failureMessage,
+      codexError,
       reasoningSummary: result.reasoningSummary
     },
     {
@@ -510,7 +528,8 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     rawOutput,
     touchedFiles: result.touchedFiles,
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    codexError
   };
 
   return {
@@ -1022,6 +1041,11 @@ async function main() {
 
 main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
+  // Write the human-readable failure to stdout so Claude Code's `!`-exec surfaces
+  // it even though we still exit non-zero for shell-scripting consumers.
+  // Try to recognise Codex API error envelopes so they render with a hint.
+  const envelope = parseCodexErrorEnvelope(message);
+  const formatted = envelope ? formatCodexError(envelope) : null;
+  process.stdout.write(`${formatted ?? message}\n`);
   process.exitCode = 1;
 });
